@@ -1,8 +1,6 @@
 # ruStFTP
 
-**ruStFTP** is a fast, cross-platform SFTP/SSH transfer engine, CLI tool, and native desktop client written in Rust for **Windows** and **Linux**.
-
-It is designed to saturate high-bandwidth links consistently across mixed workloads - many small files, huge single files, and nested directory trees.
+**ruStFTP** is a fast, cross-platform SFTP/SSH transfer engine, CLI tool, and native desktop client written in Rust for **Windows** and **Linux**.  It is designed to saturate high-bandwidth links consistently across mixed workloads - many small files, huge single files, and nested directory trees.
 
 ---
 
@@ -22,6 +20,7 @@ It is designed to saturate high-bandwidth links consistently across mixed worklo
 - Clean two-pane local/remote file browser built with native Rust (`egui`/`eframe`)—single binary.
 - Saved connection profiles with OS keyring password storage (Windows Credential Manager / Linux Secret Service), and TOFU host-key fingerprint verification.
 - Live transfer queue with throughput metrics and transfer controls.
+- Fully self-contained and portable single-file executable
 
 ### CLI (`rustftp`)
 - Full command-line interface (`get`, `put`, `ls`, `stat`, `mkdir`, `mv`, `rm`, `probe`, `profile`).
