@@ -1,0 +1,22 @@
+[package]
+name = "rustftp-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform egui desktop SFTP client powered by ruStFTP"
+
+[[bin]]
+name = "rustftp-gui"
+path = "src/main.rs"
+
+[dependencies]
+rustftp-core = { path = "../rustftp-core" }
+tokio.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+rfd.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+walkdir.workspace = true
