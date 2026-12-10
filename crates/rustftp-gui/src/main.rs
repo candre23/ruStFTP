@@ -22,6 +22,7 @@ use rustftp_core::{
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::runtime::Runtime;
@@ -139,7 +140,7 @@ struct PropertiesModal {
 }
 
 struct RuStFtpApp {
-    rt: Arc<Runtime>,
+    rt: Option<Runtime>,
     tx: UnboundedSender<AppEvent>,
     rx: UnboundedReceiver<AppEvent>,
 
@@ -158,7 +159,7 @@ struct RuStFtpApp {
     local_entries: Vec<LocalEntry>,
     local_selected: BTreeSet<usize>,
     local_last_clicked: Option<usize>,
-    local_size_gen: u64,
+    local_size_gen: Arc<AtomicU64>,
     drives: Vec<String>,
 
     // Remote browser state
@@ -197,7 +198,7 @@ struct RuStFtpApp {
 }
 
 impl RuStFtpApp {
-    fn new(cc: &eframe::CreationContext<'_>, rt: Arc<Runtime>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, rt: Runtime) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let profiles = storage::load_profiles().unwrap_or_default();
         let settings = storage::load_settings();
@@ -207,7 +208,7 @@ impl RuStFtpApp {
         let drives = enumerate_drives();
 
         let mut app = Self {
-            rt,
+            rt: Some(rt),
             tx,
             rx,
             selected_profile_idx: if profiles.is_empty() { None } else { Some(0) },
@@ -223,7 +224,7 @@ impl RuStFtpApp {
             local_entries: Vec::new(),
             local_selected: BTreeSet::new(),
             local_last_clicked: None,
-            local_size_gen: 0,
+            local_size_gen: Arc::new(AtomicU64::new(0)),
             drives,
             remote_path: "/".to_string(),
             remote_address_buf: "/".to_string(),
@@ -332,9 +333,12 @@ impl RuStFtpApp {
         self.start_local_folder_size_scan(canonical);
     }
 
+    fn rt(&self) -> &Runtime {
+        self.rt.as_ref().expect("Tokio runtime active")
+    }
+
     fn start_local_folder_size_scan(&mut self, base: PathBuf) {
-        self.local_size_gen += 1;
-        let generation = self.local_size_gen;
+        let generation = self.local_size_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let dirs: Vec<String> = self
             .local_entries
             .iter()
@@ -345,17 +349,27 @@ impl RuStFtpApp {
             return;
         }
         let tx = self.tx.clone();
-        self.rt.spawn_blocking(move || {
+        let gen_flag = self.local_size_gen.clone();
+        self.rt().spawn_blocking(move || {
             let mut sizes = Vec::with_capacity(dirs.len());
             for name in dirs {
-                let total = local_folder_stats(&base.join(&name)).total_bytes;
-                sizes.push((name, total));
+                if gen_flag.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                let Some(stats) =
+                    local_folder_stats_cancellable(&base.join(&name), &gen_flag, generation)
+                else {
+                    return;
+                };
+                sizes.push((name, stats.total_bytes));
             }
-            let _ = tx.send(AppEvent::LocalFolderSizes {
-                generation,
-                base,
-                sizes,
-            });
+            if gen_flag.load(Ordering::Acquire) == generation {
+                let _ = tx.send(AppEvent::LocalFolderSizes {
+                    generation,
+                    base,
+                    sizes,
+                });
+            }
         });
     }
 
@@ -398,7 +412,7 @@ impl RuStFtpApp {
         self.status_message = format!("Loading {target}...");
         let tx = self.tx.clone();
 
-        self.rt.spawn(async move {
+        self.rt().spawn(async move {
             match engine.list_dir(&target).await {
                 Ok(mut entries) => {
                     entries.sort_by(|a, b| {
@@ -460,7 +474,7 @@ impl RuStFtpApp {
 
         if profile.known_hosts.trim().is_empty() && profile.host_keys.trim().is_empty() {
             // Probe host key before sending any credentials.
-            self.rt.spawn(async move {
+            self.rt().spawn(async move {
                 match probe_host_key(&profile.host, profile.port).await {
                     Ok(probe) => {
                         let _ = tx.send(AppEvent::HostKeyProbed {
@@ -478,7 +492,7 @@ impl RuStFtpApp {
         }
 
         let settings = self.settings.clone();
-        self.rt.spawn(async move {
+        self.rt().spawn(async move {
             let creds = AuthCredentials {
                 password: if password.is_empty() {
                     None
@@ -567,7 +581,7 @@ impl RuStFtpApp {
         self.status_message = "Checking conflicts...".to_string();
         let tx = self.tx.clone();
 
-        self.rt.spawn(async move {
+        self.rt().spawn(async move {
             match engine
                 .check_conflicts(direction, &items, &local_base, &remote_base)
                 .await
@@ -631,7 +645,7 @@ impl RuStFtpApp {
             let full = join_remote(&self.remote_path, &name);
             self.status_message = format!("Calculating properties for {name}...");
             let tx = self.tx.clone();
-            self.rt.spawn(async move {
+            self.rt().spawn(async move {
                 match engine.folder_stats(&full).await {
                     Ok(stats) => {
                         let _ = tx.send(AppEvent::PropertiesCalculated {
@@ -654,7 +668,7 @@ impl RuStFtpApp {
             let full = self.local_path.join(&name);
             self.status_message = format!("Calculating properties for {name}...");
             let tx = self.tx.clone();
-            self.rt.spawn_blocking(move || {
+            self.rt().spawn_blocking(move || {
                 let stats = local_folder_stats(&full);
                 let _ = tx.send(AppEvent::PropertiesCalculated {
                     remote: false,
@@ -680,7 +694,7 @@ impl RuStFtpApp {
             let count = paths.len();
             self.status_message = format!("Deleting {count} remote item(s)...");
             let tx = self.tx.clone();
-            self.rt.spawn(async move {
+            self.rt().spawn(async move {
                 match engine.delete_paths(&paths).await {
                     Ok(()) => {
                         let _ = tx.send(AppEvent::OperationDone {
@@ -701,7 +715,7 @@ impl RuStFtpApp {
             let base = self.local_path.clone();
             let count = items.len();
             let tx = self.tx.clone();
-            self.rt.spawn_blocking(move || {
+            self.rt().spawn_blocking(move || {
                 for (name, is_dir) in items {
                     let target = base.join(&name);
                     let res = if is_dir {
@@ -737,7 +751,7 @@ impl RuStFtpApp {
             };
             let path = join_remote(&self.remote_path, &name);
             let tx = self.tx.clone();
-            self.rt.spawn(async move {
+            self.rt().spawn(async move {
                 match engine.mkdir(&path).await {
                     Ok(()) => {
                         let _ = tx.send(AppEvent::OperationDone {
@@ -779,7 +793,7 @@ impl RuStFtpApp {
             let old_path = join_remote(&self.remote_path, &old_name);
             let new_path = join_remote(&self.remote_path, &new_name);
             let tx = self.tx.clone();
-            self.rt.spawn(async move {
+            self.rt().spawn(async move {
                 match engine.rename(&old_path, &new_path).await {
                     Ok(()) => {
                         let _ = tx.send(AppEvent::OperationDone {
@@ -895,7 +909,9 @@ impl RuStFtpApp {
                     base,
                     sizes,
                 } => {
-                    if generation != self.local_size_gen || base != self.local_path {
+                    if generation != self.local_size_gen.load(Ordering::Acquire)
+                        || base != self.local_path
+                    {
                         continue;
                     }
                     let map: HashMap<String, u64> = sizes.into_iter().collect();
@@ -2198,8 +2214,14 @@ impl eframe::App for RuStFtpApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Immediately cancel any background local folder scans.
+        self.local_size_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(ref engine) = self.engine {
             engine.shutdown();
+        }
+        // Bound Tokio runtime shutdown so closing the window never stalls on blocking threads.
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_timeout(Duration::from_millis(150));
         }
     }
 }
@@ -2253,6 +2275,34 @@ fn local_folder_stats(path: &Path) -> FolderStats {
         }
     }
     stats
+}
+
+fn local_folder_stats_cancellable(
+    path: &Path,
+    gen_flag: &AtomicU64,
+    expected_gen: u64,
+) -> Option<FolderStats> {
+    let mut stats = FolderStats::default();
+    for (i, entry) in WalkDir::new(path)
+        .follow_links(false)
+        .min_depth(1)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .enumerate()
+    {
+        if i % 64 == 0 && gen_flag.load(Ordering::Relaxed) != expected_gen {
+            return None;
+        }
+        if entry.file_type().is_dir() {
+            stats.folders += 1;
+        } else if entry.file_type().is_file() {
+            stats.files += 1;
+            if let Ok(m) = entry.metadata() {
+                stats.total_bytes += m.len();
+            }
+        }
+    }
+    Some(stats)
 }
 
 fn dirs_home() -> PathBuf {
@@ -2330,12 +2380,10 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("Failed to start Tokio runtime"),
-    );
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to start Tokio runtime");
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
