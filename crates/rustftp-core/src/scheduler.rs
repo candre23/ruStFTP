@@ -1,6 +1,9 @@
 use crate::accel::ShellAccel;
 use crate::error::{Error, Result};
-use crate::path::{file_name_remote, join_remote, normalize_remote};
+use crate::path::{
+    file_name_remote, join_remote, normalize_remote, sanitize_component, sanitize_rel_path,
+    TargetOs,
+};
 use crate::resume::{
     cleanup_part_files, finalize_part_file, init_part_file_on_disk, inspect_or_plan_resume,
     read_at_exact, save_manifest, write_all_at, ResumeManifest,
@@ -36,14 +39,19 @@ pub struct TransferRequest {
     pub remote_path: String,
     pub local_path: PathBuf,
     pub policy: ConflictPolicy,
+    /// When true, automatically sanitize destination path components that are illegal for the
+    /// target OS (e.g., `:` or `?` on Windows).
+    pub sanitize_filenames: bool,
     /// Optional pre-scanned entries (from conflict check) to avoid scanning twice.
     pub prescanned_remote: Option<Vec<RemoteEntry>>,
 }
 
-/// Result of a fast pre-transfer conflict check.
+/// Result of a fast pre-transfer conflict and filename-validity check.
 #[derive(Debug, Clone, Default)]
 pub struct ConflictCheckResult {
     pub collisions: Vec<String>,
+    /// `(original_rel_path, sanitized_rel_path)` pairs for names containing illegal OS characters.
+    pub invalid_names: Vec<(String, String)>,
     pub prescanned: Vec<(String, Vec<RemoteEntry>)>,
 }
 
@@ -187,6 +195,7 @@ struct JobState {
     remote_path: String,
     local_path: PathBuf,
     policy: ConflictPolicy,
+    sanitize_filenames: bool,
     status: Mutex<JobStatus>,
     control: AtomicU8,
     total_bytes: AtomicU64,
@@ -406,6 +415,7 @@ impl TransferEngine {
 
         match direction {
             TransferDirection::Download => {
+                let target_os = TargetOs::local();
                 // Scan all selected remote directories concurrently (using SSH accel if available).
                 let dir_futs = items
                     .iter()
@@ -423,27 +433,43 @@ impl TransferEngine {
                 let scanned_dirs = futures::future::try_join_all(dir_futs).await?;
 
                 for (name, entries) in scanned_dirs {
-                    let local_target = local_base.join(&name);
-                    if local_target.is_dir() {
-                        for entry in &entries {
-                            if entry.is_dir {
-                                continue;
-                            }
-                            let rel = entry.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR);
-                            if local_target.join(&rel).is_file() {
+                    let (sanitized_top, top_changed) = sanitize_component(&name, target_os);
+                    if top_changed {
+                        result.invalid_names.push((name.clone(), sanitized_top.clone()));
+                    }
+                    let local_target = local_base.join(&sanitized_top);
+                    for entry in &entries {
+                        let (sanitized_rel, rel_changed) =
+                            sanitize_rel_path(&entry.rel_path, target_os);
+                        if rel_changed {
+                            result.invalid_names.push((
+                                format!("{name}/{}", entry.rel_path),
+                                format!("{sanitized_top}/{sanitized_rel}"),
+                            ));
+                        }
+                        if !entry.is_dir && local_target.is_dir() {
+                            let rel_os =
+                                sanitized_rel.replace('/', std::path::MAIN_SEPARATOR_STR);
+                            if local_target.join(&rel_os).is_file() {
                                 result
                                     .collisions
-                                    .push(format!("{name}/{}", entry.rel_path));
+                                    .push(format!("{sanitized_top}/{sanitized_rel}"));
                             }
                         }
                     }
                     result.prescanned.push((name, entries));
                 }
 
-                // Individual files: just check local filesystem (zero remote round-trips!).
+                // Individual files: validate for local OS and check local existence.
                 for (name, _is_dir) in items.iter().filter(|(_, d)| !*d) {
-                    if local_base.join(name).is_file() {
-                        result.collisions.push(name.clone());
+                    let (sanitized_name, changed) = sanitize_component(name, target_os);
+                    if changed {
+                        result
+                            .invalid_names
+                            .push((name.clone(), sanitized_name.clone()));
+                    }
+                    if local_base.join(&sanitized_name).is_file() {
+                        result.collisions.push(sanitized_name);
                     }
                 }
             }
@@ -451,38 +477,61 @@ impl TransferEngine {
                 // List remote_base ONCE (not once per file!).
                 let remote_top = control.list_dir(remote_base).await?;
                 for (name, is_dir) in items {
+                    let (sanitized_top, top_changed) = sanitize_component(name, TargetOs::Posix);
+                    if top_changed {
+                        result
+                            .invalid_names
+                            .push((name.clone(), sanitized_top.clone()));
+                    }
                     let local_target = local_base.join(name);
                     if *is_dir {
-                        if let Some(existing_dir) =
-                            remote_top.iter().find(|e| e.name == *name && e.is_dir)
+                        let existing_set: std::collections::HashSet<String> = if let Some(
+                            existing_dir,
+                        ) =
+                            remote_top.iter().find(|e| e.name == sanitized_top && e.is_dir)
                         {
-                            let remote_entries =
-                                self.accel.fast_scan(&control, &existing_dir.path).await?;
-                            let existing_set: std::collections::HashSet<String> = remote_entries
+                            self.accel
+                                .fast_scan(&control, &existing_dir.path)
+                                .await?
                                 .into_iter()
                                 .filter(|e| !e.is_dir)
                                 .map(|e| e.rel_path)
-                                .collect();
-                            for entry in WalkDir::new(&local_target)
-                                .follow_links(false)
-                                .into_iter()
-                                .filter_map(|e| e.ok())
-                            {
-                                if entry.file_type().is_file() {
-                                    if let Ok(rel) = entry.path().strip_prefix(&local_target) {
-                                        let rel_posix =
-                                            rel.to_string_lossy().replace('\\', "/");
-                                        if existing_set.contains(&rel_posix) {
-                                            result
-                                                .collisions
-                                                .push(format!("{name}/{rel_posix}"));
-                                        }
-                                    }
+                                .collect()
+                        } else {
+                            std::collections::HashSet::new()
+                        };
+                        for entry in WalkDir::new(&local_target)
+                            .follow_links(false)
+                            .into_iter()
+                            .filter_map(|e| e.ok())
+                        {
+                            if let Ok(rel) = entry.path().strip_prefix(&local_target) {
+                                if rel.as_os_str().is_empty() {
+                                    continue;
+                                }
+                                let rel_posix = rel.to_string_lossy().replace('\\', "/");
+                                let (sanitized_rel, rel_changed) =
+                                    sanitize_rel_path(&rel_posix, TargetOs::Posix);
+                                if rel_changed {
+                                    result.invalid_names.push((
+                                        format!("{name}/{rel_posix}"),
+                                        format!("{sanitized_top}/{sanitized_rel}"),
+                                    ));
+                                }
+                                if entry.file_type().is_file()
+                                    && existing_set.contains(&sanitized_rel)
+                                {
+                                    result
+                                        .collisions
+                                        .push(format!("{sanitized_top}/{sanitized_rel}"));
                                 }
                             }
                         }
-                    } else if remote_top.iter().any(|e| e.name == *name && !e.is_dir) {
-                        result.collisions.push(name.clone());
+                    } else if remote_top
+                        .iter()
+                        .any(|e| e.name == sanitized_top && !e.is_dir)
+                    {
+                        result.collisions.push(sanitized_top);
                     }
                 }
             }
@@ -505,6 +554,7 @@ impl TransferEngine {
             remote_path: normalize_remote(&req.remote_path),
             local_path: req.local_path.clone(),
             policy: req.policy,
+            sanitize_filenames: req.sanitize_filenames,
             status: Mutex::new(JobStatus::Scanning),
             control: AtomicU8::new(CTRL_RUNNING),
             total_bytes: AtomicU64::new(0),
@@ -581,6 +631,7 @@ impl TransferEngine {
                 remote_path: job.remote_path.clone(),
                 local_path: job.local_path.clone(),
                 policy: job.policy,
+                sanitize_filenames: job.sanitize_filenames,
                 prescanned_remote: None,
             };
             let eng = self.clone();
@@ -828,10 +879,25 @@ impl TransferEngine {
 
         match req.direction {
             TransferDirection::Download => {
+                let target_os = TargetOs::local();
+                let mut local_root = req.local_path.clone();
+                if let Some(leaf) = local_root.file_name().and_then(|s| s.to_str()) {
+                    let (clean_leaf, changed) = sanitize_component(leaf, target_os);
+                    if changed {
+                        if req.sanitize_filenames {
+                            local_root = local_root.with_file_name(clean_leaf);
+                        } else {
+                            return Err(Error::InvalidPath(format!(
+                                "Filename contains illegal characters for this OS: '{leaf}'"
+                            )));
+                        }
+                    }
+                }
+
                 let mut deferred_dirs = Vec::new();
                 let mut entries: Vec<(RemoteEntry, PathBuf)> = if req.is_dir {
                     // Defer creating local folders until a worker actually starts this job.
-                    deferred_dirs.push(req.local_path.clone());
+                    deferred_dirs.push(local_root.clone());
                     let scanned = match req.prescanned_remote {
                         Some(list) => list,
                         None => {
@@ -842,8 +908,16 @@ impl TransferEngine {
                     };
                     let mut out = Vec::new();
                     for e in scanned {
-                        let rel_local = e.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR);
-                        let dst = req.local_path.join(&rel_local);
+                        let (clean_rel, changed) = sanitize_rel_path(&e.rel_path, target_os);
+                        if changed && !req.sanitize_filenames {
+                            return Err(Error::InvalidPath(format!(
+                                "Path contains illegal characters for this OS: '{}'",
+                                e.rel_path
+                            )));
+                        }
+                        let use_rel = if changed { clean_rel } else { e.rel_path.clone() };
+                        let rel_local = use_rel.replace('/', std::path::MAIN_SEPARATOR_STR);
+                        let dst = local_root.join(&rel_local);
                         if e.is_dir {
                             deferred_dirs.push(dst);
                         } else {
@@ -854,7 +928,7 @@ impl TransferEngine {
                     out
                 } else {
                     let meta = self.stat(&req.remote_path).await?;
-                    vec![(meta, req.local_path.clone())]
+                    vec![(meta, local_root)]
                 };
 
                 if job.is_stopped() {
@@ -965,10 +1039,24 @@ impl TransferEngine {
             }
             TransferDirection::Upload => {
                 let control = self.pool.control();
+                let mut remote_root = normalize_remote(&req.remote_path);
+                let top_name = file_name_remote(&remote_root);
+                let (clean_top, top_changed) = sanitize_component(&top_name, TargetOs::Posix);
+                if top_changed {
+                    if req.sanitize_filenames {
+                        let parent = crate::path::parent_remote(&remote_root);
+                        remote_root = join_remote(&parent, &clean_top);
+                    } else {
+                        return Err(Error::InvalidPath(format!(
+                            "Remote name contains illegal POSIX characters: '{top_name}'"
+                        )));
+                    }
+                }
+
                 let mut pairs: Vec<(PathBuf, String, u64)> = Vec::new();
 
                 if req.is_dir {
-                    control.mkdir_all(&req.remote_path).await?;
+                    control.mkdir_all(&remote_root).await?;
                     for entry in WalkDir::new(&req.local_path)
                         .follow_links(false)
                         .into_iter()
@@ -981,7 +1069,14 @@ impl TransferEngine {
                             continue;
                         }
                         let rel_posix = rel.to_string_lossy().replace('\\', "/");
-                        let remote_dst = join_remote(&req.remote_path, &rel_posix);
+                        let (clean_rel, changed) = sanitize_rel_path(&rel_posix, TargetOs::Posix);
+                        if changed && !req.sanitize_filenames {
+                            return Err(Error::InvalidPath(format!(
+                                "Path contains illegal POSIX characters: '{rel_posix}'"
+                            )));
+                        }
+                        let use_rel = if changed { clean_rel } else { rel_posix };
+                        let remote_dst = join_remote(&remote_root, &use_rel);
                         if entry.file_type().is_dir() {
                             let _ = control.mkdir_all(&remote_dst).await;
                         } else if entry.file_type().is_file() {
@@ -991,10 +1086,9 @@ impl TransferEngine {
                     }
                 } else {
                     let size = fs::metadata(&req.local_path)?.len();
-                    if let Some(parent) = Some(crate::path::parent_remote(&req.remote_path)) {
-                        let _ = control.mkdir_all(&parent).await;
-                    }
-                    pairs.push((req.local_path.clone(), req.remote_path.clone(), size));
+                    let parent = crate::path::parent_remote(&remote_root);
+                    let _ = control.mkdir_all(&parent).await;
+                    pairs.push((req.local_path.clone(), remote_root, size));
                 }
 
                 let mut work_items = Vec::new();
@@ -1206,8 +1300,11 @@ impl TransferEngine {
                 {
                     Ok(completed) => Ok(completed),
                     Err(e) => {
-                        pooled.mark_broken();
-                        let next = if retries < 3 && !job.is_stopped() {
+                        let retryable = matches!(e, Error::Ssh(_) | Error::Sftp(_));
+                        if retryable {
+                            pooled.mark_broken();
+                        }
+                        let next = if retryable && retries < 3 && !job.is_stopped() {
                             Some(WorkItem::DownloadChunk {
                                 job_id,
                                 file,
@@ -1237,8 +1334,11 @@ impl TransferEngine {
                 {
                     Ok(completed) => Ok(completed),
                     Err(e) => {
-                        pooled.mark_broken();
-                        let next = if retries < 3 && !job.is_stopped() {
+                        let retryable = matches!(e, Error::Ssh(_) | Error::Sftp(_));
+                        if retryable {
+                            pooled.mark_broken();
+                        }
+                        let next = if retryable && retries < 3 && !job.is_stopped() {
                             Some(WorkItem::UploadChunk {
                                 job_id,
                                 file,

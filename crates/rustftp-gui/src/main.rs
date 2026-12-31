@@ -5,9 +5,9 @@ mod theme;
 
 use chrono::{DateTime, Local, Utc};
 use dialogs::{
-    show_conflict_dialog, show_host_key_dialog, show_profile_dialog, show_properties_dialog,
-    show_settings_dialog, ConflictAction, HostKeyAction, ProfileDialogAction, ProfileDialogState,
-    SettingsDialogAction,
+    show_conflict_dialog, show_host_key_dialog, show_invalid_names_dialog, show_profile_dialog,
+    show_properties_dialog, show_settings_dialog, ConflictAction, HostKeyAction,
+    InvalidNamesAction, ProfileDialogAction, ProfileDialogState, SettingsDialogAction,
 };
 use eframe::egui;
 use egui::{Align2, Color32, ComboBox, RichText, Sense, Stroke, Vec2};
@@ -114,6 +114,15 @@ struct PendingConflict {
     remote_base: String,
     result: ConflictCheckResult,
     selected_policy: ConflictPolicy,
+    sanitize_filenames: bool,
+}
+
+struct PendingInvalidNames {
+    direction: TransferDirection,
+    items: Vec<(String, bool)>,
+    local_base: PathBuf,
+    remote_base: String,
+    result: ConflictCheckResult,
 }
 
 struct PendingInputDialog {
@@ -189,6 +198,7 @@ struct RuStFtpApp {
     settings_dialog: Option<AppSettings>,
     host_key_modal: Option<PendingHostKey>,
     password_modal: Option<PendingPassword>,
+    invalid_names_modal: Option<PendingInvalidNames>,
     conflict_modal: Option<PendingConflict>,
     input_modal: Option<PendingInputDialog>,
     delete_modal: Option<PendingDeleteConfirm>,
@@ -247,6 +257,7 @@ impl RuStFtpApp {
             settings_dialog: None,
             host_key_modal: None,
             password_modal: None,
+            invalid_names_modal: None,
             conflict_modal: None,
             input_modal: None,
             delete_modal: None,
@@ -605,6 +616,7 @@ impl RuStFtpApp {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_confirmed(
         &mut self,
         direction: TransferDirection,
@@ -613,6 +625,7 @@ impl RuStFtpApp {
         remote_base: String,
         mut prescanned: HashMap<String, Vec<RemoteEntry>>,
         policy: ConflictPolicy,
+        sanitize_filenames: bool,
     ) {
         let Some(engine) = self.engine.clone() else {
             return;
@@ -630,6 +643,7 @@ impl RuStFtpApp {
                 remote_path,
                 local_path,
                 policy,
+                sanitize_filenames,
                 prescanned_remote: prescanned.remove(&name),
             };
             engine.enqueue(req);
@@ -948,7 +962,15 @@ impl RuStFtpApp {
                     result,
                 } => {
                     self.transfer_preflight = false;
-                    if result.collisions.is_empty() {
+                    if !result.invalid_names.is_empty() {
+                        self.invalid_names_modal = Some(PendingInvalidNames {
+                            direction,
+                            items,
+                            local_base,
+                            remote_base,
+                            result,
+                        });
+                    } else if result.collisions.is_empty() {
                         let prescanned: HashMap<_, _> = result.prescanned.into_iter().collect();
                         let policy = self.settings.default_conflict_policy;
                         self.enqueue_confirmed(
@@ -958,6 +980,7 @@ impl RuStFtpApp {
                             remote_base,
                             prescanned,
                             policy,
+                            false,
                         );
                     } else {
                         self.conflict_modal = Some(PendingConflict {
@@ -967,6 +990,7 @@ impl RuStFtpApp {
                             remote_base,
                             result,
                             selected_policy: self.settings.default_conflict_policy,
+                            sanitize_filenames: false,
                         });
                     }
                 }
@@ -1970,6 +1994,45 @@ impl RuStFtpApp {
             }
         }
 
+        // 5b. Illegal filename characters modal
+        if let Some(pending) = self.invalid_names_modal.take() {
+            let is_download = pending.direction == TransferDirection::Download;
+            match show_invalid_names_dialog(ctx, &pending.result.invalid_names, is_download) {
+                InvalidNamesAction::None => {
+                    self.invalid_names_modal = Some(pending);
+                }
+                InvalidNamesAction::Cancel => {
+                    self.status_message = "Transfer cancelled".to_string();
+                }
+                InvalidNamesAction::RenameAndContinue => {
+                    if pending.result.collisions.is_empty() {
+                        let prescanned: HashMap<_, _> =
+                            pending.result.prescanned.into_iter().collect();
+                        let policy = self.settings.default_conflict_policy;
+                        self.enqueue_confirmed(
+                            pending.direction,
+                            pending.items,
+                            pending.local_base,
+                            pending.remote_base,
+                            prescanned,
+                            policy,
+                            true,
+                        );
+                    } else {
+                        self.conflict_modal = Some(PendingConflict {
+                            direction: pending.direction,
+                            items: pending.items,
+                            local_base: pending.local_base,
+                            remote_base: pending.remote_base,
+                            result: pending.result,
+                            selected_policy: self.settings.default_conflict_policy,
+                            sanitize_filenames: true,
+                        });
+                    }
+                }
+            }
+        }
+
         // 6. Conflict resolution modal
         if let Some(mut pending) = self.conflict_modal.take() {
             match show_conflict_dialog(ctx, &pending.result.collisions, &mut pending.selected_policy) {
@@ -1989,6 +2052,7 @@ impl RuStFtpApp {
                         pending.remote_base,
                         prescanned,
                         policy,
+                        pending.sanitize_filenames,
                     );
                 }
             }
@@ -2198,6 +2262,7 @@ impl eframe::App for RuStFtpApp {
             || self.settings_dialog.is_some()
             || self.host_key_modal.is_some()
             || self.password_modal.is_some()
+            || self.invalid_names_modal.is_some()
             || self.conflict_modal.is_some()
             || self.input_modal.is_some()
             || self.delete_modal.is_some()

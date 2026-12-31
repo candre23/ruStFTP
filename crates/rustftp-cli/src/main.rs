@@ -114,6 +114,9 @@ enum Command {
         local: PathBuf,
         #[arg(long, value_enum, default_value_t = ConflictArg::Size)]
         conflict: ConflictArg,
+        /// Automatically rename files/folders containing characters illegal on the local OS.
+        #[arg(long)]
+        sanitize: bool,
     },
     /// Upload a local file or directory to a remote path.
     Put {
@@ -121,6 +124,9 @@ enum Command {
         remote: String,
         #[arg(long, value_enum, default_value_t = ConflictArg::Size)]
         conflict: ConflictArg,
+        /// Automatically rename files/folders containing characters illegal on the remote OS.
+        #[arg(long)]
+        sanitize: bool,
     },
     /// List a remote directory.
     Ls {
@@ -310,6 +316,7 @@ async fn main() -> Result<()> {
             remote,
             local,
             conflict,
+            sanitize,
         } => {
             let meta = engine.stat(&remote).await?;
             let local_target = if local.is_dir() {
@@ -324,6 +331,7 @@ async fn main() -> Result<()> {
                 remote_path: meta.path,
                 local_path: local_target,
                 policy: conflict.into(),
+                sanitize_filenames: sanitize,
                 prescanned_remote: None,
             };
             run_transfer_with_progress(&engine, req, cli.json).await?;
@@ -332,6 +340,7 @@ async fn main() -> Result<()> {
             local,
             remote,
             conflict,
+            sanitize,
         } => {
             if !local.exists() {
                 bail!("Local path does not exist: {}", local.display());
@@ -348,6 +357,7 @@ async fn main() -> Result<()> {
                 remote_path: normalize_remote(&remote),
                 local_path: local,
                 policy: conflict.into(),
+                sanitize_filenames: sanitize,
                 prescanned_remote: None,
             };
             run_transfer_with_progress(&engine, req, cli.json).await?;

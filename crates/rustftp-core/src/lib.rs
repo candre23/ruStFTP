@@ -8,7 +8,10 @@ pub mod storage;
 pub mod types;
 
 pub use error::{Error, Result};
-pub use path::{fmt_bytes, format_eta, join_remote, normalize_remote, parent_remote};
+pub use path::{
+    fmt_bytes, format_eta, join_remote, normalize_remote, parent_remote, sanitize_component,
+    sanitize_rel_path, TargetOs,
+};
 pub use scheduler::{ConflictCheckResult, TransferEngine, TransferRequest};
 pub use ssh::probe_host_key;
 pub use types::{

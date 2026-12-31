@@ -363,6 +363,78 @@ pub fn show_host_key_dialog(ctx: &egui::Context, probe: &HostKeyProbe) -> HostKe
     action
 }
 
+pub enum InvalidNamesAction {
+    None,
+    Cancel,
+    RenameAndContinue,
+}
+
+pub fn show_invalid_names_dialog(
+    ctx: &egui::Context,
+    invalid_names: &[(String, String)],
+    is_download: bool,
+) -> InvalidNamesAction {
+    let mut action = InvalidNamesAction::None;
+    let target_label = if is_download {
+        "local OS"
+    } else {
+        "remote server"
+    };
+
+    egui::Window::new("Illegal characters in filenames")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .min_width(480.0)
+        .max_width(640.0)
+        .show(ctx, |ui| {
+            ui.label(format!(
+                "{} file or folder name(s) contain characters not allowed by the {target_label}:",
+                invalid_names.len()
+            ));
+            ui.add_space(6.0);
+
+            egui::ScrollArea::vertical()
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    for (orig, clean) in invalid_names.iter().take(20) {
+                        ui.monospace(format!("{orig}  ->  {clean}"));
+                    }
+                    if invalid_names.len() > 20 {
+                        ui.label(
+                            RichText::new(format!(
+                                "...and {} more",
+                                invalid_names.len() - 20
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "Would you like ruStFTP to automatically rename these items on the destination using safe characters? Original source names will not be modified.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.add_space(10.0);
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Cancel").clicked() {
+                    action = InvalidNamesAction::Cancel;
+                }
+                if ui.button("Rename & Continue").clicked() {
+                    action = InvalidNamesAction::RenameAndContinue;
+                }
+            });
+        });
+
+    action
+}
+
 pub enum ConflictAction {
     None,
     Cancel,

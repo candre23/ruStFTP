@@ -105,6 +105,121 @@ pub fn format_eta(seconds: Option<f64>) -> String {
     }
 }
 
+/// Target filesystem OS rules for validating and sanitizing filenames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetOs {
+    Windows,
+    Posix,
+}
+
+impl TargetOs {
+    /// Returns the OS rules for the local machine running ruStFTP.
+    pub fn local() -> Self {
+        #[cfg(windows)]
+        {
+            Self::Windows
+        }
+        #[cfg(not(windows))]
+        {
+            Self::Posix
+        }
+    }
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitize a single filename or directory component for `target`.
+/// Returns `(sanitized_name, was_changed)`.
+pub fn sanitize_component(name: &str, target: TargetOs) -> (String, bool) {
+    match target {
+        TargetOs::Windows => {
+            let mut out = String::with_capacity(name.len());
+            for ch in name.chars() {
+                if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                    || (ch as u32) < 0x20
+                {
+                    out.push('_');
+                } else {
+                    out.push(ch);
+                }
+            }
+            // Windows disallows trailing dots or spaces on path components.
+            let trimmed = out.trim_end_matches(['.', ' ']);
+            let mut cleaned = if trimmed.is_empty() {
+                "_".to_string()
+            } else {
+                trimmed.to_string()
+            };
+            if is_windows_reserved_name(&cleaned) {
+                cleaned.insert(0, '_');
+            }
+            let changed = cleaned != name;
+            (cleaned, changed)
+        }
+        TargetOs::Posix => {
+            let mut out = String::with_capacity(name.len());
+            for ch in name.chars() {
+                if ch == '\0' || ch == '/' {
+                    out.push('_');
+                } else {
+                    out.push(ch);
+                }
+            }
+            if out.is_empty() || out == "." || out == ".." {
+                out = "_".to_string();
+            }
+            let changed = out != name;
+            (out, changed)
+        }
+    }
+}
+
+/// Sanitize every component of a `/` or `\` separated relative path for `target`.
+/// Returns `(sanitized_posix_rel_path, was_changed)`.
+pub fn sanitize_rel_path(rel_path: &str, target: TargetOs) -> (String, bool) {
+    let mut changed = false;
+    let mut parts = Vec::new();
+    for seg in rel_path.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        let (clean, seg_changed) = sanitize_component(seg, target);
+        if seg_changed {
+            changed = true;
+        }
+        parts.push(clean);
+    }
+    (parts.join("/"), changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,5 +241,33 @@ mod tests {
     fn test_shell_quote() {
         assert_eq!(shell_quote("simple"), "'simple'");
         assert_eq!(shell_quote("it's a test"), "'it'\"'\"'s a test'");
+    }
+
+    #[test]
+    fn test_sanitize_windows_and_posix() {
+        assert_eq!(
+            sanitize_component("Movie: Part 2?.mkv", TargetOs::Windows),
+            ("Movie_ Part 2_.mkv".to_string(), true)
+        );
+        assert_eq!(
+            sanitize_component("trailing. ", TargetOs::Windows),
+            ("trailing".to_string(), true)
+        );
+        assert_eq!(
+            sanitize_component("CON.txt", TargetOs::Windows),
+            ("_CON.txt".to_string(), true)
+        );
+        assert_eq!(
+            sanitize_component("Normal File (2026).mkv", TargetOs::Windows),
+            ("Normal File (2026).mkv".to_string(), false)
+        );
+        assert_eq!(
+            sanitize_rel_path("Show: S01/Ep 1: Pilot?.mkv", TargetOs::Windows),
+            ("Show_ S01/Ep 1_ Pilot_.mkv".to_string(), true)
+        );
+        assert_eq!(
+            sanitize_component("Movie: Part 2.mkv", TargetOs::Posix),
+            ("Movie: Part 2.mkv".to_string(), false)
+        );
     }
 }
